@@ -26,7 +26,6 @@ import 'package:lichess_mobile/src/model/engine/position_evaluator.dart';
 import 'package:lichess_mobile/src/model/game/player.dart';
 import 'package:lichess_mobile/src/network/socket.dart';
 import 'package:lichess_mobile/src/service/move_feedback.dart';
-import 'package:lichess_mobile/src/service/sound_service.dart';
 import 'package:lichess_mobile/src/utils/json.dart';
 import 'package:lichess_mobile/src/utils/rate_limit.dart';
 import 'package:logging/logging.dart';
@@ -56,6 +55,10 @@ class BroadcastAnalysisController(final BroadcastAnalysisControllerParams params
   StreamSubscription<void>? _socketOpenSubscription;
 
   late SocketClient _socketClient;
+
+  /// Whether the board jumped to a new live move that is not evaluated yet, see [_reloadPgn].
+  bool _isEvalPending = false;
+
   late Root _root;
 
   final _syncDebouncer = Debouncer(const Duration(milliseconds: 150));
@@ -88,14 +91,13 @@ class BroadcastAnalysisController(final BroadcastAnalysisControllerParams params
 
     _socketOpenSubscription = _socketClient.connectedStream.listen((_) {
       if (!ref.mounted) return;
+      _requestPendingEval();
       if (state.value?.isNewOrOngoing == true) {
         _syncDebouncer(() {
           _reloadPgn();
         });
       }
     });
-
-    await _socketClient.firstConnection;
 
     _appLifecycleListener = AppLifecycleListener(
       onResume: () {
@@ -108,9 +110,16 @@ class BroadcastAnalysisController(final BroadcastAnalysisControllerParams params
       },
     );
 
-    final pgnWithAnalysisSummary = await ref
-        .read(broadcastRepositoryProvider)
-        .getGamePgn(params.roundId, params.gameId);
+    late BroadcastGamePgnWithAnalysisSummary pgnWithAnalysisSummary;
+    Future<void> connection;
+    do {
+      connection = _socketClient.firstConnection;
+      await connection;
+      pgnWithAnalysisSummary = await ref
+          .read(broadcastRepositoryProvider)
+          .getGamePgn(params.roundId, params.gameId);
+      // The socket was closed meanwhile: moves may have been missed, so load the game again.
+    } while (connection != _socketClient.firstConnection);
 
     final game = PgnGame.parsePgn(pgnWithAnalysisSummary.pgn);
     final pgnHeaders = IMap(game.headers);
@@ -156,6 +165,30 @@ class BroadcastAnalysisController(final BroadcastAnalysisControllerParams params
     return broadcastState;
   }
 
+  /// Reopens the socket of the round if another screen took it.
+  ///
+  /// The app has a single active socket. Opening a game of another round closes this one, but this
+  /// controller is kept alive by its screen, further down in the navigation stack: [build], which
+  /// opens the socket, doesn't run again when coming back. Without this the board stays frozen.
+  ///
+  /// The moves missed in the meantime are loaded by [_reloadPgn] once the socket is connected.
+  ///
+  /// The screen must only call this while it is the top route: it would otherwise take the socket
+  /// from the screen on top of it.
+  void reopenSocketIfNeeded() {
+    // The load failed: neither the reconnection nor the socket events would load it again.
+    if (state.hasError && !state.hasValue && !state.isLoading) {
+      ref.invalidateSelf();
+      return;
+    }
+
+    final pool = ref.read(socketPoolProvider);
+    if (pool.currentClient.route != _socketClient.route) {
+      // The client is the same as before, so the stream subscriptions are still valid.
+      pool.open(_socketClient.route);
+    }
+  }
+
   Future<void> _reloadPgn() async {
     if (!state.hasValue) return;
     final key = _key;
@@ -196,13 +229,35 @@ class BroadcastAnalysisController(final BroadcastAnalysisControllerParams params
           pgnRootComments: rootComments,
           broadcastPath: broadcastPath,
           root: _root.view,
+          currentBranchOpening: currentBranchOpeningAt(newCurrentPath),
           lastMove: lastMove,
           clocks: _getClocks(newCurrentPath),
           analysisSummary: pgnWithAnalysisSummary.analysisSummary,
           acplChartData: _makeAcplChartData(),
         ),
       );
+
+      // Moves were missed and the user was following the game: the board jumped to the new live
+      // move without going through [_setPath], so look up the openings of the missed moves and
+      // request the evaluation of the new position here.
+      if (newCurrentPath != curState.currentPath) {
+        state = AsyncData(state.requireValue.copyWith(engineInThreatMode: false));
+        initMainlineOpenings();
+        _isEvalPending = true;
+        _requestPendingEval();
+      }
     }
+  }
+
+  /// Requests the evaluation of the live move the board jumped to, if any.
+  ///
+  /// The game is also reloaded when the app is resumed, even under a screen of another round, which
+  /// has the socket and may be using the engine: the evaluation then waits for the socket.
+  void _requestPendingEval() {
+    if (!_isEvalPending || !state.hasValue) return;
+    if (ref.read(socketPoolProvider).currentClient.route != _socketClient.route) return;
+    _isEvalPending = false;
+    requestEval();
   }
 
   @override
@@ -453,24 +508,15 @@ class BroadcastAnalysisController(final BroadcastAnalysisControllerParams params
 
     final isForward = path.size > state.requireValue.currentPath.size;
     if (currentNode is Branch) {
-      // normal move feedback
-      if (!isNavigating && isForward) {
-        final isCheck = currentNode.sanMove.isCheck;
-        if (currentNode.sanMove.isCapture) {
-          ref
-              .read(moveFeedbackServiceProvider)
-              .captureFeedback(state.requireValue.variant, check: isCheck);
+      if (pathChange) {
+        final moveFeedbackService = ref.read(moveFeedbackServiceProvider);
+        if (!isNavigating && isForward) {
+          moveFeedbackService.playedMove(currentNode.sanMove, variant: state.requireValue.variant);
         } else {
-          ref.read(moveFeedbackServiceProvider).moveFeedback(check: isCheck);
-        }
-      }
-      // if navigating and an actually movement occurred, only sound feedback
-      else if (pathChange) {
-        final soundService = ref.read(soundServiceProvider);
-        if (currentNode.sanMove.isCapture) {
-          soundService.playCaptureSound(state.requireValue.variant);
-        } else {
-          soundService.play(Sound.move);
+          moveFeedbackService.replayedMove(
+            currentNode.sanMove,
+            variant: state.requireValue.variant,
+          );
         }
       }
 

@@ -88,6 +88,11 @@ Uri lichessWSUri(
 
 String _directSocketHost() => kLichessWSHost;
 
+/// An ackable message waiting for the server's ack: when it was last sent, its ack [id], the
+/// message itself, and the key that lets a later message or [SocketClient.cancelAck] stop its
+/// retries.
+typedef _PendingAck = ({DateTime at, int id, Map<String, Object> message, String? retryKey});
+
 /// A lichess WebSocket client.
 ///
 /// Handles authentication:
@@ -192,7 +197,7 @@ class SocketClient(
   StreamSubscription<SocketEvent>? _socketStreamSubscription;
 
   /// The list of acknowledgeable messages.
-  final List<(DateTime, int, Map<String, dynamic>)> _acks = [];
+  final List<_PendingAck> _acks = [];
 
   /// Messages that were sent while the socket was not connected.
   ///
@@ -258,6 +263,9 @@ class SocketClient(
   bool isDisposed = false;
 
   /// A [Future] that completes when the first connection is established.
+  ///
+  /// If the client is closed before that, it completes with the first connection after it is opened
+  /// again. Whoever waits for it may no longer need it by then, and has to check.
   Future<void> get firstConnection => _firstConnection.future;
 
   /// Connect or reconnect the WebSocket.
@@ -371,9 +379,10 @@ class SocketClient(
         channel.sink.add(message);
         _resendWhenOpen.removeAt(0);
         if (ackId != null) {
-          final index = _acks.indexWhere((rec) => rec.$2 == ackId);
+          final index = _acks.indexWhere((ack) => ack.id == ackId);
           if (index != -1) {
-            _acks[index] = (now, _acks[index].$2, _acks[index].$3);
+            final ack = _acks[index];
+            _acks[index] = (at: now, id: ack.id, message: ack.message, retryKey: ack.retryKey);
           }
         }
       }
@@ -418,12 +427,31 @@ class SocketClient(
     }
   }
 
+  /// Stops retrying the pending ackable message sent with [retryKey], if there is one.
+  ///
+  /// A copy already written to the socket may still reach the server.
+  void cancelAck(String retryKey) {
+    final index = _acks.indexWhere((ack) => ack.retryKey == retryKey);
+    if (index == -1) return;
+    final id = _acks.removeAt(index).id;
+    _resendWhenOpen.removeWhere((entry) => entry.$1 == id);
+  }
+
   /// Sends a message to the websocket.
   ///
   /// [noRetry] drops the message when there is no connection to write it to, instead of queueing
-  /// it for the next one. It says nothing about [ackable] messages, which are retried until acked
-  /// whatever happens.
-  void send(String topic, Object? data, {bool? ackable, bool? withLag, bool noRetry = false}) {
+  /// it for the next one. [ackable] messages are retried until acknowledged, or until superseded
+  /// when they have a [retryKey]: sending another message with the same key, or calling
+  /// [cancelAck] with it, stops retrying the pending one.
+  void send(
+    String topic,
+    Object? data, {
+    bool? ackable,
+    String? retryKey,
+    bool? withLag,
+    bool noRetry = false,
+  }) {
+    assert(retryKey == null || ackable == true, 'retryKey only applies to ackable messages');
     Map<String, Object> message;
     int? ackId;
 
@@ -437,7 +465,8 @@ class SocketClient(
           if (withLag == true) 'l': _averageLag.value.inMilliseconds,
         },
       };
-      _acks.add((clock_package.clock.now(), ackId, message));
+      if (retryKey != null) cancelAck(retryKey);
+      _acks.add((at: clock_package.clock.now(), id: ackId, message: message, retryKey: retryKey));
     } else {
       message = {
         't': topic,
@@ -484,13 +513,16 @@ class SocketClient(
   /// Closes the WebSocket connection when temporarily not needed (by default
   /// this is when we open another one).
   ///
-  /// The connection can be reopend later by calling [connect]. This will reset
-  /// the [firstConnection] future and the [nbConnectionAttempts] and [nbConnectionSuccess] counters.
+  /// The connection can be reopened later by calling [connect]. This will reset the
+  /// [nbConnectionAttempts] and [nbConnectionSuccess] counters, and the [firstConnection] future if
+  /// it has completed.
   Future<void> close() {
     nbConnectionAttempts = 0;
     nbConnectionSuccess = 0;
     _stopFailing();
-    _firstConnection = Completer<void>();
+    if (_firstConnection.isCompleted) {
+      _firstConnection = Completer<void>();
+    }
     return _disconnect();
   }
 
@@ -828,16 +860,16 @@ class SocketClient(
       return;
     }
     _logger.fine('Server acked message ${event.data} on $route');
-    _acks.removeWhere((rec) => rec.$2 == event.data);
+    _acks.removeWhere((ack) => ack.id == event.data);
   }
 
   void _resendAcks() {
     final sink = _sink;
     if (sink == null) return;
     final resendCutoff = clock_package.clock.now().subtract(const Duration(milliseconds: 2500));
-    for (final (at, _, ack) in _acks) {
-      if (at.isBefore(resendCutoff)) {
-        final encoded = jsonEncode(ack);
+    for (final ack in _acks) {
+      if (ack.at.isBefore(resendCutoff)) {
+        final encoded = jsonEncode(ack.message);
         _logger.fine('Resending unacked message $encoded on $route');
         sink.add(encoded);
       }

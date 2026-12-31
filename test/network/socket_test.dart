@@ -997,6 +997,49 @@ void main() {
       },
     );
 
+    test('closing before the first connection does not abandon those waiting for it', () async {
+      final socketClient = makeTestSocketClient(
+        fakeChannelFactory: FakeWebSocketChannelFactory(
+          (_) => FakeWebSocketChannel(defaultSocketUri),
+        ),
+      );
+
+      socketClient.connect();
+      var isConnected = false;
+      final firstConnection = socketClient.firstConnection.then((_) => isConnected = true);
+      socketClient.close();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(isConnected, isFalse);
+
+      socketClient.connect();
+      await firstConnection.timeout(const Duration(seconds: 1));
+      expect(socketClient.nbConnectionSuccess, 1);
+
+      socketClient.close();
+    });
+
+    test('closing after the first connection makes the next one a first connection', () async {
+      final socketClient = makeTestSocketClient(
+        fakeChannelFactory: FakeWebSocketChannelFactory(
+          (_) => FakeWebSocketChannel(defaultSocketUri),
+        ),
+      );
+
+      socketClient.connect();
+      await socketClient.firstConnection;
+      socketClient.close();
+
+      var isConnected = false;
+      final firstConnection = socketClient.firstConnection.then((_) => isConnected = true);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(isConnected, isFalse);
+
+      socketClient.connect();
+      await firstConnection.timeout(const Duration(seconds: 1));
+
+      socketClient.close();
+    });
+
     test('queues a message sent while the socket is connecting and sends it once open', () async {
       final fakeChannel = FakeWebSocketChannel(defaultSocketUri);
 
@@ -1076,6 +1119,64 @@ void main() {
         expect(sent.where((m) => m == '{"t":"move","d":{"u":"e2e4","a":1}}').length, 1);
 
         socketClient.close();
+      });
+    });
+
+    test('a retry key replaces only matching messages on both reconnect and retry', () {
+      fakeAsync((async) {
+        final channel = FakeWebSocketChannel(defaultSocketUri);
+        final socketClient = makeTestSocketClient(
+          fakeChannelFactory: FakeWebSocketChannelFactory((_) => channel),
+        );
+        final sent = <Object?>[];
+        channel.sentMessagesExceptPing.listen(sent.add);
+        socketClient.send('old', null, ackable: true, retryKey: 'first');
+        socketClient.send('other', null, ackable: true, retryKey: 'second');
+        socketClient.send('new', null, ackable: true, retryKey: 'first');
+        socketClient.send('new', null, ackable: true);
+        socketClient.send('new', null, ackable: true);
+        socketClient.connect();
+        async.flushMicrotasks();
+
+        const expected = [
+          '{"t":"other","d":{"a":2}}',
+          '{"t":"new","d":{"a":3}}',
+          '{"t":"new","d":{"a":4}}',
+          '{"t":"new","d":{"a":5}}',
+        ];
+        expect(sent, expected);
+        sent.clear();
+        async.elapse(const Duration(milliseconds: 2600));
+        expect(sent, expected);
+        socketClient.dispose();
+      });
+    });
+
+    test('cancelAck stops retrying the queued or sent message with that key only', () {
+      fakeAsync((async) {
+        final channel = FakeWebSocketChannel(defaultSocketUri);
+        final socketClient = makeTestSocketClient(
+          fakeChannelFactory: FakeWebSocketChannelFactory((_) => channel),
+        );
+        final sent = <Object?>[];
+        channel.sentMessagesExceptPing.listen(sent.add);
+        // Queued while not connected.
+        socketClient.send('queued', null, ackable: true, retryKey: 'first');
+        socketClient.send('other', null, ackable: true, retryKey: 'second');
+        socketClient.cancelAck('first');
+        socketClient.connect();
+        async.flushMicrotasks();
+        expect(sent, ['{"t":"other","d":{"a":2}}']);
+
+        // Sent on an open socket, then cancelled before its retry.
+        socketClient.send('sent', null, ackable: true, retryKey: 'first');
+        async.flushMicrotasks();
+        socketClient.cancelAck('first');
+        socketClient.cancelAck('unknown');
+        sent.clear();
+        async.elapse(const Duration(milliseconds: 2600));
+        expect(sent, ['{"t":"other","d":{"a":2}}']);
+        socketClient.dispose();
       });
     });
 

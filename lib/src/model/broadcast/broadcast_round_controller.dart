@@ -103,8 +103,6 @@ class BroadcastRoundController(final BroadcastRoundId broadcastRoundId)
       }
     });
 
-    await _socketClient.firstConnection;
-
     _appLifecycleListener = AppLifecycleListener(
       onResume: () {
         if (ref.mounted && state.value?.round.status == RoundStatus.live) {
@@ -115,13 +113,35 @@ class BroadcastRoundController(final BroadcastRoundId broadcastRoundId)
       },
     );
 
-    final round = await ref.read(broadcastRepositoryProvider).getRound(broadcastRoundId);
+    late BroadcastRoundResponse round;
+    Future<void> connection;
+    do {
+      connection = _socketClient.firstConnection;
+      await connection;
+      round = await ref.read(broadcastRepositoryProvider).getRound(broadcastRoundId);
+      // The socket was closed meanwhile: updates may have been missed, so load the round again.
+    } while (connection != _socketClient.firstConnection);
     return BroadcastRoundState(
       round: round.round,
       games: round.games,
       isTeamTournament: round.tournament.teamTable == true,
       isSubscribed: round.isSubscribed,
     );
+  }
+
+  /// Reopens the socket of the round if another screen took it.
+  void reopenSocketIfNeeded() {
+    // The load failed: neither the reconnection nor the socket events would load it again.
+    if (state.hasError && !state.hasValue && !state.isLoading) {
+      ref.invalidateSelf();
+      return;
+    }
+
+    final pool = ref.read(socketPoolProvider);
+    if (pool.currentClient.route != _socketClient.route) {
+      // The client is the same as before, so the stream subscriptions are still valid.
+      pool.open(_socketClient.route);
+    }
   }
 
   Future<void> _syncRound() async {

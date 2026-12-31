@@ -154,6 +154,55 @@ void main() {
       );
     }, variant: kPlatformVariant);
 
+    testWidgets('cancelling a seek before the lobby socket connects closes the screen', (
+      WidgetTester tester,
+    ) async {
+      final seekRequests = <String>[];
+      final slowClient = MockClient((request) async {
+        if (request.url.path != '/api/board/seek') return await client.get(request.url);
+        seekRequests.add(request.method);
+        await Future<void>.delayed(const Duration(seconds: 1));
+        return await mockResponse('', 200);
+      });
+      final app = await makeTestProviderScopeApp(
+        tester,
+        home: const Scaffold(body: Text('Home')),
+        overrides: {
+          lichessClientProvider: lichessClientProvider.overrideWith(
+            (ref) => LichessClient(slowClient, ref),
+          ),
+          webSocketChannelFactoryProvider: webSocketChannelFactoryProvider.overrideWithValue(
+            const DelayedFakeWebSocketChannelFactory(
+              Duration(milliseconds: 800),
+              createDefaultFakeWebSocketChannel,
+            ),
+          ),
+        },
+      );
+      await tester.pumpWidget(app);
+      Navigator.of(tester.element(find.text('Home'))).push(
+        GameScreen.buildRoute(
+          source: const LobbySource(
+            GameSeek(clock: (Duration(minutes: 3), Duration(seconds: 2)), rated: true),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      await tester.tap(find.widgetWithText(BottomBarButton, 'Cancel'));
+      for (var i = 0; i < 20; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      expect(find.byType(GameScreen), findsNothing);
+      expect(find.text('Home'), findsOneWidget);
+      expect(seekRequests, isEmpty);
+
+      // The lobby socket is disposed, and the default one takes over.
+      await tester.pump(const Duration(seconds: 2));
+    });
+
     testWidgets('a game from the pool with a seek', (WidgetTester tester) async {
       final app = await makeTestProviderScopeApp(
         tester,
@@ -1355,6 +1404,138 @@ void main() {
         expect(boardHasPiece(tester, Square.d4, Piece.whitePawn), isTrue);
       }, variant: kPlatformVariant);
     });
+
+    testWidgets('a resync that undoes a move stops retries of that move', (tester) async {
+      final socketFactory = ListenableFakeWebSocketChannelFactory(
+        createDefaultFakeWebSocketChannel,
+      );
+      await createTestGame(tester, pgn: 'e4 e5', socketFactory: socketFactory);
+      final sent = <String>[];
+      final subscription = socketFactory.outgoingMessages(testGameSocketUri).listen((raw) {
+        final message = jsonDecode(raw as String) as Map<String, dynamic>;
+        if (message['t'] == 'move') {
+          final data = message['d'] as Map<String, dynamic>;
+          sent.add(data['u'] as String);
+        }
+      });
+      addTearDown(subscription.cancel);
+
+      await playMove(tester, 'g1', 'f3');
+      // The connection drops before Nf3 reaches the server. The board rolls back on reconnect.
+      final container = ProviderScope.containerOf(tester.element(find.byType(GameScreen)));
+      await container.read(socketPoolProvider).currentClient.connect();
+      sendServerSocketMessages(testGameSocketUri, [
+        makeFullEvent(
+          testGameFullId.gameId,
+          'e4 e5',
+          whiteUserName: 'Peter',
+          blackUserName: 'Steven',
+          youAre: .white,
+        ),
+      ]);
+      await tester.pump();
+      expect(boardHasPiece(tester, Square.g1, Piece.whiteKnight), isTrue);
+      // The board shows Nf3 undone: it is not retried while the player thinks about another move.
+      await tester.pump(const Duration(seconds: 3));
+      expect(sent, ['g1f3']);
+
+      await playMove(tester, 'd2', 'd4');
+      sendServerSocketMessages(testGameSocketUri, [
+        '{"t":"ack","d":2}',
+        '{"t":"move","v":1,"d":{"ply":3,"uci":"d2d4","san":"d4"}}',
+        '{"t":"move","v":2,"d":{"ply":4,"uci":"e5d4","san":"exd4"}}',
+      ]);
+      await tester.pump();
+      expect(boardHasPiece(tester, Square.d4, Piece.blackPawn), isTrue);
+      // Nf3 would be legal again now.
+      await tester.pump(const Duration(seconds: 3));
+      expect(sent, ['g1f3', 'd2d4']);
+    }, variant: kPlatformVariant);
+
+    testWidgets('the echo of a castling move written king to rook does not reload', (tester) async {
+      var connections = 0;
+      final socketFactory = ListenableFakeWebSocketChannelFactory((route) {
+        connections++;
+        return createDefaultFakeWebSocketChannel(route);
+      });
+      await createTestGame(tester, pgn: 'e4 e5 Nf3 Nc6 Bc4 Bc5', socketFactory: socketFactory);
+      final connectionsBefore = connections;
+
+      await playMove(tester, 'e1', 'g1');
+      sendServerSocketMessages(testGameSocketUri, [
+        '{"t":"move","v":1,"d":{"ply":7,"uci":"e1h1","san":"O-O"}}',
+      ]);
+      await tester.pump();
+      expect(connections, connectionsBefore);
+      expect(boardHasPiece(tester, Square.g1, Piece.whiteKing), isTrue);
+    }, variant: kPlatformVariant);
+
+    testWidgets('a move the server played after a resync undid it, under another move, reloads', (
+      tester,
+    ) async {
+      var connections = 0;
+      final socketFactory = ListenableFakeWebSocketChannelFactory((route) {
+        connections++;
+        return createDefaultFakeWebSocketChannel(route);
+      });
+      await createTestGame(tester, pgn: 'e4 e5', socketFactory: socketFactory);
+      final sent = <String>[];
+      final subscription = socketFactory.outgoingMessages(testGameSocketUri).listen((raw) {
+        final message = jsonDecode(raw as String) as Map<String, dynamic>;
+        if (message['t'] == 'move') {
+          final data = message['d'] as Map<String, dynamic>;
+          sent.add(data['u'] as String);
+        }
+      });
+      addTearDown(subscription.cancel);
+
+      await playMove(tester, 'g1', 'f3');
+      // The socket reconnects and the resync, computed before Nf3 sent on open reached the server,
+      // undoes it.
+      final container = ProviderScope.containerOf(tester.element(find.byType(GameScreen)));
+      await container.read(socketPoolProvider).currentClient.connect();
+      sendServerSocketMessages(testGameSocketUri, [
+        makeFullEvent(
+          testGameFullId.gameId,
+          'e4 e5',
+          whiteUserName: 'Peter',
+          blackUserName: 'Steven',
+          youAre: .white,
+        ),
+      ]);
+      await tester.pump();
+      expect(boardHasPiece(tester, Square.g1, Piece.whiteKnight), isTrue);
+
+      // The player moves again before the server plays the Nf3 it got on open. The ack of d4 does
+      // not come back, so d4 is still pending, and old enough to be resent when a socket opens.
+      await playMove(tester, 'd2', 'd4');
+      await tester.pump(const Duration(seconds: 3));
+      final connectionsBefore = connections;
+      sent.clear();
+      sendServerSocketMessages(testGameSocketUri, [
+        '{"t":"move","v":1,"d":{"ply":3,"uci":"g1f3","san":"Nf3"}}',
+      ]);
+      await tester.pump();
+      expect(connections, connectionsBefore + 1, reason: 'the game reloads');
+
+      // d4 was made in a position the server never had: the reconnect does not send it again,
+      // where it could be played once it is white's turn.
+      await tester.pump(kFakeWebSocketConnectionLag);
+      expect(sent, isEmpty);
+      sendServerSocketMessages(testGameSocketUri, [
+        makeFullEvent(
+          testGameFullId.gameId,
+          'e4 e5 Nf3',
+          whiteUserName: 'Peter',
+          blackUserName: 'Steven',
+          youAre: .white,
+          socketVersion: 1,
+        ),
+      ]);
+      await tester.pump();
+      expect(boardHasPiece(tester, Square.f3, Piece.whiteKnight), isTrue);
+      expect(boardHasPiece(tester, Square.d2, Piece.whitePawn), isTrue);
+    }, variant: kPlatformVariant);
 
     testWidgets('takeback', (WidgetTester tester) async {
       await createTestGame(
